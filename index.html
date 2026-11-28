@@ -8,13 +8,15 @@
   <script src="mqtt.min.js"></script>
 </head>
 <body>
-  <div id="ui" style="display:none;">
+    <div id="ui" style="display:none;">
     <div class="stats">
       <div>Игрок: <strong id="curPlayerName" style="color:#00d26a;">—</strong></div>
       <div>Время: <span id="timer" style="color:#ff4757; font-weight:bold;">30.0</span> с</div>
       <div>Очки: <strong id="score">0</strong></div>
+      <button id="forceSkipBtn" class="gray" style="display:none; padding:4px 10px; font-size:12px;">Пропустить ход</button>
     </div>
   </div>
+
 
   <div class="game-box">
     <canvas id="game" width="800" height="450"></canvas>
