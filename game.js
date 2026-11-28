@@ -11,12 +11,11 @@ sessionStorage.setItem('ng_id', myPlayerId);
 let client = null, roomCode = '', isHost = false, gamePhase = 'LOBBY';
 let players = [], curIdx = 0, isRun = false, mouseMode = false, mouseDown = false;
 let audioCtx, analyser, buf, score = 0, bestScore = 0, timeLeft = 30, lastT = 0, targets = [], finishX = 0, flashRed = 0, lastSyncT = 0;
-let myAvatarSrc = '', imgCache = {};
+let myAvatarSrc = '', imgCache = {}, endRetryTimer = null;
 const player = { x: 150, y: 200, targetY: 200, vy: 0, r: 22, active: false, waiting: false };
 let cropState = { img: null, x: 0, y: 0, scale: 1, drag: false, sx: 0, sy: 0 };
 
-// Состояние для плавной отрисовки на ТВ и защиты от лагов сети
-let hostView = { y: 200, targetY: 200, active: false, finishX: 1500, flashRed: 0, lastPacketAt: 0, lastScore: 0, activeRound: false };
+let hostView = { y: 200, targetY: 200, active: false, finishX: 1500, targetFinishX: 1500, baseFinishX: 1500, flashRed: 0, lastPacketAt: 0, turnStartedAt: 0, lastScore: 0, activeRound: false };
 
 const level = [
   { d: 1.0, len: 1.2, h: 0.4 }, { d: 0.6, len: 0.8, h: 0.6 }, { d: 0.6, len: 0.8, h: 0.8 },
@@ -35,7 +34,7 @@ function getLightPlayers() {
 }
 
 document.getElementById('phoneFileInp').onchange = e => {
-  const file = e.target.files;
+  const file = e.target.files[0];
   if (!file) return;
   const reader = new FileReader();
   reader.onload = ev => {
@@ -88,6 +87,14 @@ document.getElementById('saveCropBtn').onclick = () => {
   cropModal.style.display = 'none';
 };
 
+function createMqttClient() {
+  return mqtt.connect(BROKER_URL, {
+    clientId: 'ng_' + myPlayerId + '_' + Math.random().toString(36).slice(2, 6),
+    reconnectPeriod: 1000,
+    keepalive: 30
+  });
+}
+
 // --- ХОСТ (ТВ / ПК) ---
 document.getElementById('createRoomBtn').onclick = () => {
   const btn = document.getElementById('createRoomBtn');
@@ -95,19 +102,20 @@ document.getElementById('createRoomBtn').onclick = () => {
   btn.disabled = true; btn.textContent = 'Подключение...';
   isHost = true; gamePhase = 'LOBBY';
   roomCode = Math.floor(1000 + Math.random() * 9000).toString();
-  client = mqtt.connect(BROKER_URL);
+  client = createMqttClient();
 
   client.on('connect', () => {
     client.subscribe('notegame/' + roomCode + '/to_host');
     roleScreen.style.display = 'none';
     hostLobby.style.display = 'flex';
     document.getElementById('roomCodeDisplay').textContent = roomCode;
-    requestAnimationFrame(hostRenderLoop);
   });
 
   client.on('message', (topic, message) => {
     try { handleHostData(JSON.parse(message.toString())); } catch (e) {}
   });
+
+  requestAnimationFrame(hostRenderLoop);
 };
 
 function updateHostLobby() {
@@ -124,13 +132,13 @@ function updateHostLobby() {
 }
 
 function broadcastToPhones(msg) {
-  if (client && client.connected) {
+  if (client) {
     client.publish('notegame/' + roomCode + '/to_phones', JSON.stringify(msg));
   }
 }
 
 function sendToHost(msg) {
-  if (client && client.connected) {
+  if (client) {
     client.publish('notegame/' + roomCode + '/to_host', JSON.stringify({ senderId: myPlayerId, ...msg }));
   }
 }
@@ -142,12 +150,13 @@ document.getElementById('hostStartBtn').onclick = () => {
 function startTurnFlow(prevText) {
   gamePhase = 'TURN_WAIT';
   hostView.activeRound = false;
+  hostView.turnStartedAt = performance.now();
   const cur = players[curIdx];
   showTurnUI(cur, curIdx, prevText, false);
   broadcastToPhones({ type: 'TURN_WAIT', curIdx, players: getLightPlayers(), prevText });
 }
 
-// --- СМАРТФОН ИГРОКА + АВТОВОССТАНОВЛЕНИЕ ПРИ ОБНОВЛЕНИИ СТРАНИЦЫ ---
+// --- СМАРТФОН ИГРОКА ---
 function connectAsPhone(code, rawName, isAutoReconnect) {
   roomCode = code;
   if (!isAutoReconnect) {
@@ -155,7 +164,7 @@ function connectAsPhone(code, rawName, isAutoReconnect) {
     sessionStorage.setItem('ng_name', rawName);
   }
   document.getElementById('joinStatus').textContent = isAutoReconnect ? 'Восстановление подключения...' : 'Подключение...';
-  client = mqtt.connect(BROKER_URL);
+  client = createMqttClient();
 
   client.on('connect', () => {
     client.subscribe('notegame/' + roomCode + '/to_phones');
@@ -182,7 +191,6 @@ document.getElementById('connectBtn').onclick = () => {
   connectAsPhone(code, rawName, false);
 };
 
-// Если игрок случайно обновил страницу на телефоне — возвращаем его в комнату автоматически
 const savedRoom = sessionStorage.getItem('ng_room');
 if (savedRoom) {
   roleScreen.style.display = 'none';
@@ -232,7 +240,22 @@ function buildLevelTargets() {
   return { list, endX: cx + 150 };
 }
 
+function startHostRoundView() {
+  gamePhase = 'ROUND';
+  const built = buildLevelTargets();
+  targets = built.list;
+  hostView = {
+    y: 180, targetY: 180, active: false,
+    finishX: built.endX, targetFinishX: built.endX, baseFinishX: built.endX,
+    flashRed: 0, lastPacketAt: performance.now(), turnStartedAt: performance.now(), lastScore: 0, activeRound: true
+  };
+  turnScreen.style.display = 'none';
+  uiBar.style.display = 'block';
+  document.getElementById('forceSkipBtn').style.display = 'inline-block';
+}
+
 function finishHostTurn(statusType, finalPts) {
+  if (gamePhase !== 'ROUND' && gamePhase !== 'TURN_WAIT') return;
   hostView.activeRound = false;
   uiBar.style.display = 'none';
   document.getElementById('forceSkipBtn').style.display = 'none';
@@ -258,9 +281,7 @@ function finishHostTurn(statusType, finalPts) {
 }
 
 document.getElementById('forceSkipBtn').onclick = () => {
-  if (isHost && hostView.activeRound) {
-    finishHostTurn('disconnect', Math.round(hostView.lastScore));
-  }
+  if (isHost) finishHostTurn('disconnect', Math.round(hostView.lastScore));
 };
 
 function handleHostData(data) {
@@ -271,6 +292,9 @@ function handleHostData(data) {
       updateHostLobby();
       if (gamePhase === 'TURN_WAIT' || gamePhase === 'ROUND') {
         broadcastToPhones({ type: 'TURN_WAIT', curIdx, players: getLightPlayers(), prevText: '' });
+      } else if (gamePhase === 'LAST_PLAYER') {
+        const light = getLightPlayers();
+        broadcastToPhones({ type: 'LAST_PLAYER', finished: light[curIdx], statusMsg: 'Раунд завершён!', players: light });
       } else if (gamePhase === 'BOARD') {
         broadcastToPhones({ type: 'BOARD', players: getLightPlayers() });
       }
@@ -290,19 +314,11 @@ function handleHostData(data) {
     updateHostLobby();
   } else if (data.type === 'ROUND_START') {
     if (data.senderId !== players[curIdx]?.id) return;
-    gamePhase = 'ROUND';
-    const built = buildLevelTargets();
-    targets = built.list;
-    hostView = {
-      y: 180, targetY: 180, active: false,
-      finishX: built.endX, targetFinishX: built.endX, baseFinishX: built.endX,
-      flashRed: 0, lastPacketAt: performance.now(), lastScore: 0, activeRound: true
-    };
-    turnScreen.style.display = 'none';
-    uiBar.style.display = 'block';
-    document.getElementById('forceSkipBtn').style.display = 'inline-block';
+    if (!hostView.activeRound) startHostRoundView();
   } else if (data.type === 'ST') {
-    if (!hostView.activeRound || data.senderId !== players[curIdx]?.id) return;
+    if (data.senderId !== players[curIdx]?.id) return;
+    if (!hostView.activeRound && gamePhase === 'TURN_WAIT') startHostRoundView();
+    if (!hostView.activeRound) return;
     hostView.lastPacketAt = performance.now();
     hostView.targetY = data.y;
     hostView.active = data.a === 1;
@@ -312,7 +328,7 @@ function handleHostData(data) {
     document.getElementById('timer').textContent = data.t.toFixed(1);
     document.getElementById('score').textContent = Math.round(data.s);
   } else if (data.type === 'TURN_END') {
-    if (!hostView.activeRound || data.senderId !== players[curIdx]?.id) return;
+    if (data.senderId !== players[curIdx]?.id) return;
     finishHostTurn(data.statusType, data.finalPts);
   } else if (data.type === 'SHOW_BOARD') {
     gamePhase = 'BOARD';
@@ -330,11 +346,11 @@ function handleHostData(data) {
 
 function hostRenderLoop(now) {
   if (isHost && hostView.activeRound) {
-    if (now - hostView.lastPacketAt > 6000) {
+    if (now - hostView.lastPacketAt > 7000 || now - hostView.turnStartedAt > 36000) {
       finishHostTurn('disconnect', Math.round(hostView.lastScore));
     } else {
-      hostView.y += (hostView.targetY - hostView.y) * 0.35;
-      hostView.finishX += (hostView.targetFinishX - hostView.finishX) * 0.35;
+      hostView.y += (hostView.targetY - hostView.y) * 0.25;
+      hostView.finishX += (hostView.targetFinishX - hostView.finishX) * 0.25;
       const shift = hostView.finishX - hostView.baseFinishX;
       targets.forEach(t => {
         t.x = t.baseX + shift;
@@ -356,16 +372,20 @@ function handlePhoneData(data) {
     sessionStorage.removeItem('ng_room');
     document.getElementById('joinStatus').textContent = 'Комната заполнена (максимум 8 игроков)!';
   } else if (data.type === 'TURN_WAIT') {
+    if (endRetryTimer) { clearInterval(endRetryTimer); endRetryTimer = null; }
     players = data.players;
     curIdx = data.curIdx;
     showTurnUI(players[curIdx], curIdx, data.prevText, players[curIdx].id === myPlayerId);
   } else if (data.type === 'LAST_PLAYER') {
+    if (endRetryTimer) { clearInterval(endRetryTimer); endRetryTimer = null; }
     players = data.players;
     showLastPlayerUI(data.finished, data.statusMsg);
   } else if (data.type === 'BOARD') {
+    if (endRetryTimer) { clearInterval(endRetryTimer); endRetryTimer = null; }
     lastPlayerScreen.style.display = 'none';
     showLeaderboard(data.players);
   } else if (data.type === 'RESET_LOBBY') {
+    if (endRetryTimer) { clearInterval(endRetryTimer); endRetryTimer = null; }
     endScreen.style.display = 'none';
     joinScreen.style.display = 'flex';
     document.getElementById('joinStatus').textContent = 'Ожидайте старта нового раунда...';
@@ -458,8 +478,8 @@ function respawnAtNextNote() {
   }
   player.targetY = player.y; player.vy = 0; player.active = false; player.waiting = true;
 }
-
 function beginPhoneRound() {
+  if (endRetryTimer) { clearInterval(endRetryTimer); endRetryTimer = null; }
   timeLeft = 30; bestScore = 0; resetAttempt();
   uiBar.style.display = 'block'; turnScreen.style.display = 'none';
   sendToHost({ type: 'ROUND_START' });
@@ -539,7 +559,20 @@ function endPhoneTurn(statusType) {
   if (score > bestScore) bestScore = score;
   const finalPts = Math.round(bestScore);
   ctx.clearRect(0, 0, 800, 450);
+
+  turnScreen.style.display = 'flex';
+  document.getElementById('prevResult').textContent = 'Ваш результат: ' + finalPts + ' очков';
+  document.getElementById('nextPlayerTitle').textContent = 'Раунд завершён!';
+  document.getElementById('turnSubText').textContent = 'Передаём ход следующему игроку...';
+  document.getElementById('turnControls').style.display = 'none';
+
   sendToHost({ type: 'TURN_END', statusType, finalPts });
+  let attempts = 0;
+  endRetryTimer = setInterval(() => {
+    attempts++;
+    if (attempts > 6) { clearInterval(endRetryTimer); endRetryTimer = null; return; }
+    sendToHost({ type: 'TURN_END', statusType, finalPts });
+  }, 800);
 }
 
 function loop(now) {
@@ -571,7 +604,7 @@ function loop(now) {
   if (player.x >= finishX) { score += 500; endPhoneTurn('finish'); return; }
 
   renderScene(player, targets, finishX, flashRed, myAvatarSrc);
-  if (now - lastSyncT > 65) {
+  if (now - lastSyncT > 150) {
     lastSyncT = now;
     sendToHost({
       type: 'ST',
